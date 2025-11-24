@@ -191,7 +191,8 @@ class GoLibrespotWebSocketClient:
             album_cover_url = event.get("album_cover_url")
             _LOGGER.debug("Metadata event - album_cover_url: %s", album_cover_url)
 
-            track_data = {
+            # Build new track data
+            new_track_data = {
                 "uri": event.get("uri"),
                 "name": event.get("name"),
                 "artist_names": event.get("artist_names", []),
@@ -199,12 +200,37 @@ class GoLibrespotWebSocketClient:
                 "album_cover_url": album_cover_url,
                 "duration": event.get("duration"),
             }
-            self._data["track"] = track_data
             
-            # ADDED: Reset position to 0 for new track
-            self._data["position"] = 0
-            self._position_updated_at = dt_util.utcnow()
-            _LOGGER.debug("New track metadata - reset position to 0")
+            # Only update track if we have complete metadata (at least name and URI)
+            # This prevents showing empty card during track transitions
+            has_complete_metadata = new_track_data.get("name") and new_track_data.get("uri")
+            
+            if has_complete_metadata:
+                # Check if this is a new track (different URI)
+                old_uri = self._data.get("track", {}).get("uri") if "track" in self._data else None
+                is_new_track = old_uri != new_track_data["uri"]
+                
+                # Update track data
+                self._data["track"] = new_track_data
+                
+                if is_new_track:
+                    # Reset position to 0 for new track
+                    self._data["position"] = 0
+                    self._position_updated_at = dt_util.utcnow()
+                    _LOGGER.debug("New track metadata - reset position to 0")
+                else:
+                    _LOGGER.debug("Updated metadata for same track")
+            else:
+                # Incomplete metadata - merge with existing data to avoid empty card
+                _LOGGER.debug("Received incomplete metadata, keeping previous track visible")
+                if "track" in self._data and self._data["track"]:
+                    # Merge: only update fields that have values
+                    for key, value in new_track_data.items():
+                        if value:  # Only update non-empty values
+                            self._data["track"][key] = value
+                else:
+                    # No existing track data, use what we have
+                    self._data["track"] = new_track_data
 
         elif event_type in ["playing", "will_play"]:
             self._data["paused"] = False
@@ -215,9 +241,17 @@ class GoLibrespotWebSocketClient:
                     self._data["track"] = {}
                 current_uri = self._data["track"].get("uri")
                 if current_uri != event["uri"]:
-                    # New track - we might need to fetch full metadata
+                    # New track detected - update URI
                     self._data["track"]["uri"] = event["uri"]
-                    # Keep existing metadata if available, WebSocket metadata event will update it
+                    
+                    # Check if we have complete metadata for this new track
+                    has_name = self._data["track"].get("name")
+                    has_complete_metadata = has_name and len(self._data["track"].get("artist_names", [])) > 0
+                    
+                    if not has_complete_metadata:
+                        # New track without complete metadata - fetch it immediately
+                        _LOGGER.debug("New track detected without metadata, fetching status")
+                        asyncio.create_task(self._fetch_initial_status())
             if "play_origin" in event:
                 self._data["play_origin"] = event["play_origin"]
             
